@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import asyncio
 import json
+import math
 import os
 import random
 import time
@@ -35,9 +36,9 @@ _refresh_locks: Dict[str, asyncio.Lock] = {}
 # Loaded credential set from token.json; each entry will be enriched with access cache
 _creds: List[dict] = []
 
-# Optional credential reserved for catalog/metadata traffic. It is deliberately
-# kept out of the playback pool and is not request-serialized.
-_catalog_cred: Optional[dict] = None
+# Catalog credentials rotate independently of the serialized playback pool.
+_catalog_creds: List[dict] = []
+_catalog_cred_index = 0
 
 # Global semaphore to limit concurrent album track fetches across all requests
 _album_tracks_sem = asyncio.Semaphore(20)
@@ -315,10 +316,8 @@ if os.path.exists(TOKEN_FILE):
             }
             if cred["refresh_token"]:
                 if is_catalog:
-                    if _catalog_cred is None:
-                        _catalog_cred = cred
-                    else:
-                        logger.warning("Ignoring additional catalog credential in %s", TOKEN_FILE)
+                    if not any(c["refresh_token"] == cred["refresh_token"] for c in _catalog_creds):
+                        _catalog_creds.append(cred)
                 elif not any(c["refresh_token"] == cred["refresh_token"] for c in _creds):
                     _creds.append(cred)
 
@@ -336,22 +335,23 @@ if REFRESH_TOKEN:
     if not any(c["refresh_token"] == REFRESH_TOKEN for c in _creds):
         _creds.append(env_cred)
 
-if _catalog_cred is None and CATALOG_REFRESH_TOKEN:
-    _catalog_cred = {
+if not _catalog_creds and CATALOG_REFRESH_TOKEN:
+    _catalog_creds.append({
         "client_id": CATALOG_CLIENT_ID,
         "client_secret": CATALOG_CLIENT_SECRET,
         "refresh_token": CATALOG_REFRESH_TOKEN,
         "user_id": CATALOG_USER_ID,
         "access_token": None,
         "expires_at": 0,
-    }
+    })
 
-if _catalog_cred is not None:
+if _catalog_creds:
     # A credential explicitly reserved for catalog traffic must never also
     # become a playback slot, even if it was duplicated via environment vars.
+    catalog_refresh_tokens = {cred["refresh_token"] for cred in _catalog_creds}
     _creds[:] = [
         cred for cred in _creds
-        if cred["refresh_token"] != _catalog_cred["refresh_token"]
+        if cred["refresh_token"] not in catalog_refresh_tokens
     ]
 
 if _creds:
@@ -364,6 +364,17 @@ def _pick_credential() -> dict:
     if not _creds:
         raise HTTPException(status_code=500, detail="No Tidal credentials available; populate token.json")
     return random.choice(_creds)
+
+
+def _pick_catalog_credential() -> dict:
+    global _catalog_cred_index
+    if not _catalog_creds:
+        raise HTTPException(status_code=500, detail="No Tidal catalog credentials available; populate token.json")
+
+    # Advance before token refresh can yield, keeping concurrent selections fair.
+    index = _catalog_cred_index % len(_catalog_creds)
+    _catalog_cred_index = (index + 1) % len(_catalog_creds)
+    return _catalog_creds[index]
 
 
 def _lock_for_cred(cred: dict) -> asyncio.Lock:
@@ -545,12 +556,24 @@ async def get_http_client() -> httpx.AsyncClient:
     return _http_client
 
 
-async def refresh_tidal_token(cred: Optional[dict] = None):
+async def refresh_tidal_token(
+    cred: Optional[dict] = None,
+    *,
+    force_refresh: bool = False,
+    rejected_token: Optional[str] = None,
+):
     """Refresh a token for the provided credential set."""
     cred = cred or _pick_credential()
+    if rejected_token is None:
+        rejected_token = cred["access_token"]
 
     async with _lock_for_cred(cred):
-        if cred["access_token"] and time.time() < cred["expires_at"]:
+        # A concurrent request may already have replaced the rejected bearer.
+        if (
+            cred["access_token"]
+            and time.time() < cred["expires_at"]
+            and (not force_refresh or cred["access_token"] != rejected_token)
+        ):
             return cred["access_token"]
 
         if USE_PROXIES and ROTATE_PROXIES_ON_REFRESH:
@@ -608,32 +631,60 @@ async def get_tidal_token(force_refresh: bool = False):
     return await get_tidal_token_for_cred(force_refresh=force_refresh)
 
 
-async def get_tidal_token_for_cred(force_refresh: bool = False, cred: Optional[dict] = None):
+async def get_tidal_token_for_cred(
+    force_refresh: bool = False,
+    cred: Optional[dict] = None,
+    *,
+    rejected_token: Optional[str] = None,
+):
     """Retrieve an access token for a specific credential; pick random if not provided."""
     cred = cred or _pick_credential()
 
     if not force_refresh and cred["access_token"] and time.time() < cred["expires_at"]:
         return cred["access_token"], cred
 
-    token = await refresh_tidal_token(cred)
+    token = await refresh_tidal_token(
+        cred, force_refresh=force_refresh, rejected_token=rejected_token
+    )
     return token, cred
 
 
-async def get_catalog_token_for_cred(force_refresh: bool = False, cred: Optional[dict] = None):
-    """Return the unrestricted catalog credential, falling back for compatibility."""
-    if cred is not None:
-        return await get_tidal_token_for_cred(force_refresh=force_refresh, cred=cred)
-    if _catalog_cred is not None:
-        return await get_tidal_token_for_cred(force_refresh=force_refresh, cred=_catalog_cred)
+async def get_catalog_token_for_cred(
+    force_refresh: bool = False,
+    cred: Optional[dict] = None,
+    *,
+    rejected_token: Optional[str] = None,
+):
+    """Rotate catalog accounts unless one is already bound to this request."""
+    if _catalog_creds:
+        if cred not in _catalog_creds:
+            cred = _pick_catalog_credential()
+        return await get_tidal_token_for_cred(
+            force_refresh=force_refresh, cred=cred, rejected_token=rejected_token
+        )
     if CATALOG_TOKEN:
         return CATALOG_TOKEN, None
-    return await get_tidal_token_for_cred(force_refresh=force_refresh)
+    # Preserve playback-only installations, but never use this fallback when
+    # dedicated catalog authentication is configured.
+    return await get_tidal_token_for_cred(
+        force_refresh=force_refresh, cred=cred, rejected_token=rejected_token
+    )
 
 
-async def _get_request_token(*, catalog: bool, force_refresh: bool = False, cred: Optional[dict] = None):
+async def _get_request_token(
+    *,
+    catalog: bool,
+    force_refresh: bool = False,
+    cred: Optional[dict] = None,
+    rejected_token: Optional[str] = None,
+):
     if catalog:
-        return await get_catalog_token_for_cred(force_refresh=force_refresh, cred=cred)
-    return await get_tidal_token_for_cred(force_refresh=force_refresh, cred=cred)
+        return await get_catalog_token_for_cred(
+            force_refresh=force_refresh, cred=cred, rejected_token=rejected_token
+        )
+    return await get_tidal_token_for_cred(
+        force_refresh=force_refresh, cred=cred, rejected_token=rejected_token
+    )
 
 
 async def make_request(
@@ -644,60 +695,10 @@ async def make_request(
     *,
     catalog: bool = True,
 ):
-    if token is None:
-        token, cred = await _get_request_token(catalog=catalog, cred=cred)
-    client = await get_http_client()
-    headers = {"authorization": f"Bearer {token}"}
-
-    try:
-        for attempt in range(_RATE_LIMIT_MAX_RETRIES + 1):
-            resp = await client.get(url, headers=headers, params=params)
-            _log_response("GET", url, resp)
-
-            if resp.status_code == 401:
-                token, cred = await _get_request_token(catalog=catalog, force_refresh=True, cred=cred)
-                headers = {"authorization": f"Bearer {token}"}
-                resp = await client.get(url, headers=headers, params=params)
-                _log_response("GET (retry after 401)", url, resp)
-
-            if resp.status_code == 429 and attempt < _RATE_LIMIT_MAX_RETRIES:
-                delay = min(_RATE_LIMIT_BASE_DELAY * (2 ** attempt), _RATE_LIMIT_MAX_DELAY)
-                retry_after = resp.headers.get("Retry-After")
-                if retry_after:
-                    try:
-                        delay = min(delay, max(float(retry_after), 0))
-                    except ValueError:
-                        pass
-                delay = min(delay, _RATE_LIMIT_MAX_DELAY)
-                logger.warning("Upstream 429 for %s, retrying in %.1fs (attempt %d/%d)", url, delay, attempt + 1, _RATE_LIMIT_MAX_RETRIES)
-                await asyncio.sleep(delay)
-                continue
-
-            if resp.status_code == 404:
-                fresh_token, fresh_cred = await _get_request_token(catalog=catalog, force_refresh=True, cred=cred)
-                if fresh_token != token:
-                    headers = {"authorization": f"Bearer {fresh_token}"}
-                    resp = await client.get(url, headers=headers, params=params)
-                    _log_response("GET (retry after 404 token refresh)", url, resp)
-                    token, cred = fresh_token, fresh_cred
-
-            break
-
-        resp.raise_for_status()
-        return {"version": API_VERSION, "data": resp.json()}
-    except httpx.HTTPStatusError as e:
-        logger.error(
-            "Upstream API error %s %s %s",
-            e.response.status_code,
-            url,
-            e.response.text[:1000],
-            exc_info=e,
-        )
-        raise HTTPException(status_code=e.response.status_code, detail="Upstream API error")
-    except httpx.RequestError as e:
-        if isinstance(e, httpx.TimeoutException):
-            raise HTTPException(status_code=429, detail="Upstream timeout")
-        raise HTTPException(status_code=503, detail="Connection error to Tidal")
+    payload, _, _ = await authed_get_json(
+        url, params=params, token=token, cred=cred, catalog=catalog
+    )
+    return {"version": API_VERSION, "data": payload}
 
 
 async def authed_get_json(
@@ -708,47 +709,80 @@ async def authed_get_json(
     cred: Optional[dict] = None,
     catalog: bool = True,
 ):
-    """Perform an authenticated GET, retrying once on 401. Returns payload with updated token/cred."""
+    """Perform a GET with token refresh and bounded catalog account failover."""
 
-    if token is None:
+    if token is None or (
+        catalog and (_catalog_creds or CATALOG_TOKEN) and cred not in _catalog_creds
+    ):
         token, cred = await _get_request_token(catalog=catalog, cred=cred)
 
     client = await get_http_client()
     headers = {"authorization": f"Bearer {token}"}
+    alternate_creds = None
+    attempt = 0
 
     try:
-        for attempt in range(_RATE_LIMIT_MAX_RETRIES + 1):
+        while True:
             resp = await client.get(url, headers=headers, params=params)
             _log_response("GET", url, resp)
 
             if resp.status_code == 401:
-                token, cred = await _get_request_token(catalog=catalog, force_refresh=True, cred=cred)
+                token, cred = await _get_request_token(
+                    catalog=catalog, force_refresh=True, cred=cred, rejected_token=token
+                )
+                client = await get_http_client()
                 headers["authorization"] = f"Bearer {token}"
                 resp = await client.get(url, headers=headers, params=params)
                 _log_response("GET (retry after 401)", url, resp)
 
-            if resp.status_code == 429 and attempt < _RATE_LIMIT_MAX_RETRIES:
-                delay = min(_RATE_LIMIT_BASE_DELAY * (2 ** attempt), _RATE_LIMIT_MAX_DELAY)
-                retry_after = resp.headers.get("Retry-After")
-                if retry_after:
-                    try:
-                        delay = min(delay, max(float(retry_after), 0))
-                    except ValueError:
-                        pass
-                delay = min(delay, _RATE_LIMIT_MAX_DELAY)
-                logger.warning("Upstream 429 for %s, retrying in %.1fs (attempt %d/%d)", url, delay, attempt + 1, _RATE_LIMIT_MAX_RETRIES)
-                await asyncio.sleep(delay)
-                continue
-
             if resp.status_code == 404:
-                fresh_token, fresh_cred = await _get_request_token(catalog=catalog, force_refresh=True, cred=cred)
+                fresh_token, fresh_cred = await _get_request_token(
+                    catalog=catalog, force_refresh=True, cred=cred, rejected_token=token
+                )
                 if fresh_token != token:
+                    client = await get_http_client()
                     headers["authorization"] = f"Bearer {fresh_token}"
                     resp = await client.get(url, headers=headers, params=params)
                     _log_response("GET (retry after 404 token refresh)", url, resp)
                     token, cred = fresh_token, fresh_cred
 
-            break
+            if resp.status_code != 429:
+                break
+
+            if alternate_creds is None:
+                alternate_creds = iter(())
+                if catalog and len(_catalog_creds) > 1:
+                    # Walk the pool once from this request's account without moving the global cursor.
+                    index = _catalog_creds.index(cred)
+                    alternate_creds = iter(_catalog_creds[index + 1:] + _catalog_creds[:index])
+
+            for alternate in alternate_creds:
+                try:
+                    token, cred = await get_catalog_token_for_cred(cred=alternate)
+                except HTTPException as exc:
+                    if exc.status_code != 401:
+                        raise
+                    logger.warning("Could not refresh a fallback catalog account for %s", url)
+                    continue
+                client = await get_http_client()
+                headers["authorization"] = f"Bearer {token}"
+                logger.info("Upstream 429 for %s, trying another catalog account", url)
+                break
+            else:
+                if attempt >= _RATE_LIMIT_MAX_RETRIES:
+                    break
+                delay = min(_RATE_LIMIT_BASE_DELAY * (2 ** attempt), _RATE_LIMIT_MAX_DELAY)
+                retry_after = resp.headers.get("Retry-After")
+                if retry_after:
+                    try:
+                        retry_after_delay = float(retry_after)
+                        if math.isfinite(retry_after_delay):
+                            delay = max(delay, retry_after_delay)
+                    except ValueError:
+                        pass
+                logger.warning("Upstream 429 for %s, retrying in %.1fs (attempt %d/%d)", url, delay, attempt + 1, _RATE_LIMIT_MAX_RETRIES)
+                await asyncio.sleep(delay)
+                attempt += 1
 
         resp.raise_for_status()
         return resp.json(), token, cred
@@ -891,7 +925,9 @@ async def widevine_proxy(request: Request):
             _log_response(request.method, url, resp)
 
             if resp.status_code == 401:
-                token, cred = await get_tidal_token_for_cred(force_refresh=True, cred=cred)
+                token, cred = await get_tidal_token_for_cred(
+                    force_refresh=True, cred=cred, rejected_token=token
+                )
                 headers["authorization"] = f"Bearer {token}"
                 resp = await client.request(request.method, url, headers=headers, content=body)
                 _log_response(f"{request.method} (retry)", url, resp)

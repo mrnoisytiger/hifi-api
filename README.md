@@ -36,7 +36,9 @@ For a client/agent-oriented migration guide, see
 
 - Every playback credential is limited to one in-flight playback request. With two playback accounts, at most two playback requests run concurrently, one on each account.
 - To reserve an account for unrestricted search, album, artist, playlist, and other metadata traffic, add `"role": "catalog"` to that account's entry in `token.json`. A catalog account does not need an active subscription and is excluded from playback rotation.
+- Add multiple catalog entries to rotate between them in round-robin order on each API request. Metadata fan-out normally shares the request's selected account. If a catalog call gets a `429`, it tries each remaining catalog account once without waiting. If none succeeds and the call is still rate-limited, it retries up to three times on the last account that returned `429`, with 1, 2, and 4 seconds of backoff or longer if required by a numeric `Retry-After` header. Rotation is local to each server process and does not eliminate upstream account- or IP-based rate limits.
 - Alternatively, configure `CATALOG_CLIENT_ID`, `CATALOG_CLIENT_SECRET`, and `CATALOG_REFRESH_TOKEN` in `.env`. `CATALOG_TOKEN` also accepts a static bearer token, but cannot refresh it automatically.
+- When catalog authentication is configured, catalog requests never fall back to playback accounts. Installations without any catalog authentication retain the existing playback-account fallback for metadata.
 
 If all playback accounts are occupied, playback endpoints return `202 Accepted` immediately instead of silently holding the HTTP request:
 
@@ -59,7 +61,7 @@ The response also includes `Location`, `Retry-After`, `X-Playback-Queue-Position
 
 Completed, failed, and cancelled request records expire after five minutes.
 
-Example `token.json` with two playback accounts and one catalog account:
+Example `token.json` with two playback accounts and two rotating catalog accounts:
 
 ```json
 [
@@ -79,11 +81,20 @@ Example `token.json` with two playback accounts and one catalog account:
     "role": "catalog",
     "client_ID": "...",
     "client_secret": "...",
-    "refresh_token": "catalog-account-refresh-token",
+    "refresh_token": "catalog-account-1-refresh-token",
+    "userID": "..."
+  },
+  {
+    "role": "catalog",
+    "client_ID": "...",
+    "client_secret": "...",
+    "refresh_token": "catalog-account-2-refresh-token",
     "userID": "..."
   }
 ]
 ```
+
+Credentials are loaded at startup. Restart the server after adding or changing accounts in `token.json`.
 
 Run the server with:
 
